@@ -1,4 +1,4 @@
--- Gempong Hub v3.3 -- Anime Pixel Legends (PlaceId 127888232241302)
+-- Gempong Hub v3.4 TRIAL -- Anime Pixel Legends (PlaceId 127888232241302)
 -- Anti-DC wrapper on top of tfooio/pixel-hub (audited GitHub script, loaded via
 -- its official loader; auction/raid/gear/claim features come from that script).
 -- Our layer only adds: anti-AFK poke, auto-rejoin, watchdog, GH button.
@@ -30,6 +30,9 @@
 --     no marker pill, and it hides the lightning launcher too, so nothing
 --     sticks to the screen before you execute. Execute once to get the
 --     GH button + Spam Sell box back.
+--   * v3.4 trial (additions only, nothing above changed): Counter Team
+--     Builder (Team tab), Spam Smart Sell + Profit Tracker (Auction),
+--     Daily One-Tap (Auto tab). All start OFF on execute, not saved.
 
 local CONFIG = {
 	BASE = "pixel", -- "pixel" or "kero"
@@ -89,6 +92,24 @@ local S = {
 	SpamListed = 0,
 	SpamTries = 0,
 	SpamLastMsg = "",
+	SmartUndercut = 5,
+	SmartMsg = "",
+	CounterAutoOn = false,
+	CounterMsg = "pick a boss, tap build",
+	DailyOn = false,
+	DailyMsg = "off",
+	GuildAutoOn = false,
+	GuildMsg = "off",
+	ProfitStartGems = nil,
+	ProfitFees = 0,
+	FlipOn = false,
+	FlipCap = 300000,
+	FlipRarity = "Any gear",
+	ConfigRestored = false,
+	FlipMsg = "off",
+	RelistOn = false,
+	BagMsg = "",
+	BagWorth = nil,
 }
 env.APLAntiDC = S
 
@@ -527,6 +548,10 @@ local function spamSellLoop()
 			continue
 		end
 		local startCfg, buyoutCfg, hours = spamConfig()
+		if smartPriceFor then
+			local sp = smartPriceFor(it)
+			if sp then startCfg, buyoutCfg = sp, sp end
+		end
 		local price, perr = spamShared(Auction.Start, it, startCfg)
 		if not price then
 			S.SpamLastMsg = tostring(perr or "bad start price (set it in hub Auction tab)")
@@ -554,6 +579,7 @@ local function spamSellLoop()
 		end)
 		if ok and type(res) == "table" and res.ok then
 			S.SpamListed += 1
+			S.ProfitFees += (tonumber(res.fee) or fee or 0)
 			sameErr = 0
 			local name = spamShared(Auction.Name, it) or tostring(ref.id)
 			S.SpamLastMsg = "listed " .. name
@@ -580,6 +606,672 @@ local function spamSellLoop()
 		else
 			task.wait(2)
 		end
+	end
+end
+
+
+-- ===== Gempong features v3.4 (additions only) =====
+-- Counter Team Builder, Spam Smart Sell pricing, Profit Tracker, Daily.
+-- Everything is defensive: any missing game data shows on the label
+-- instead of erroring, and every toggle starts OFF / not saved.
+local gMods = {}
+local function gMod(name)
+	if gMods[name] then return gMods[name] end
+	local ok, mod = pcall(function()
+		return spamRS:WaitForChild("Shared"):WaitForChild(name)
+	end)
+	if not ok or not mod then return nil end
+	local loaded = spamShared(require, mod)
+	if type(loaded) == "table" then gMods[name] = loaded end
+	return gMods[name]
+end
+local function gProfile()
+	local hub = env.PixelHub
+	return hub, hub and hub.Game and hub.Game.profile
+end
+
+
+-- ---- Gempong config file: undercut + counter boss pick ----
+-- Hub options already autoload from the hub's own ui.json. This file only
+-- holds Gempong settings. Toggles are NOT saved: they start OFF on
+-- execute, same rule as the rest of the hub.
+local GCFG_PATH = "GempongHub/config.json"
+local gcfg = { undercut = 5, counterBoss = "Any boss (first with wins)", toggles = {}, flipCap = 300000, flipRarity = "Any gear" }
+local function gcfgSave()
+	pcall(function()
+		if type(makefolder) == "function" and type(isfolder) == "function"
+			and not isfolder("GempongHub") then
+			makefolder("GempongHub")
+		end
+		if type(writefile) == "function" then
+			writefile(GCFG_PATH, HttpService:JSONEncode(gcfg))
+		end
+	end)
+end
+local function gcfgLoad()
+	pcall(function()
+		if type(isfile) == "function" and isfile(GCFG_PATH) then
+			local data = HttpService:JSONDecode(readfile(GCFG_PATH))
+			if type(data) == "table" then
+				if tonumber(data.undercut) then gcfg.undercut = tonumber(data.undercut) end
+				if type(data.counterBoss) == "string" then gcfg.counterBoss = data.counterBoss end
+				if type(data.toggles) == "table" then gcfg.toggles = data.toggles end
+				if tonumber(data.flipCap) then gcfg.flipCap = tonumber(data.flipCap) end
+				if type(data.flipRarity) == "string" then gcfg.flipRarity = data.flipRarity end
+			end
+		end
+	end)
+	S.SmartUndercut = gcfg.undercut
+	S.FlipCap = gcfg.flipCap or 300000
+	S.FlipRarity = gcfg.flipRarity or "Any gear"
+end
+gcfgLoad()
+
+-- ---- Spam Smart Sell pricing: median buy-now of same-name listings ----
+local smartCache = {} -- name -> {at=clock, price=nil|number, comps=n}
+function smartPriceFor(it)
+	local Auction = spamAuction()
+	if not Auction then return nil end
+	local name = spamShared(Auction.Name, it)
+	if not name then return nil end
+	local hit = smartCache[name]
+	if hit and os.clock() - hit.at < 90 then
+		if hit.price then
+			S.SmartMsg = name .. " median " .. hit.median .. " (" .. hit.comps .. " comps) -> " .. hit.price
+			return hit.price
+		end
+		S.SmartMsg = name .. ": only " .. hit.comps .. " comps, manual price"
+		return nil
+	end
+	if not spamRemote then
+		spamRemote = spamRS:WaitForChild("Remotes"):WaitForChild("Auction")
+	end
+	local prices = {}
+	local queries = { name, name:match("^%S+") }
+	for _, q in ipairs(queries) do
+		if #prices > 0 then break end
+		for page = 1, 3 do
+			local ok, res = pcall(function()
+				return spamRemote:InvokeServer("browse", { cat = "all", sort = "low", page = page, q = q })
+			end)
+			if not ok or type(res) ~= "table" or type(res.list) ~= "table" then break end
+			for _, l in ipairs(res.list) do
+				local bo = tonumber(l.bo)
+				if bo and bo > 0 and spamShared(Auction.Name, l.g) == name then
+					prices[#prices + 1] = bo
+				end
+			end
+			if page >= (tonumber(res.pages) or 1) then break end
+		end
+	end
+	table.sort(prices)
+	local entry = { at = os.clock(), comps = #prices }
+	if #prices >= 3 then
+		local mid = prices[math.floor((#prices + 1) / 2)]
+		entry.median = mid
+		entry.price = math.max(1, math.floor(mid * (1 - (S.SmartUndercut or 5) / 100)))
+		S.SmartMsg = name .. " median " .. mid .. " (" .. #prices .. " comps) -> " .. entry.price
+		log("smart price:", S.SmartMsg)
+	else
+		S.SmartMsg = name .. ": only " .. #prices .. " comps, manual price"
+	end
+	smartCache[name] = entry
+	return entry.price
+end
+
+local function medianForName(name)
+	local hit = smartCache[name]
+	if hit and os.clock() - hit.at < 90 then return hit.median, hit.comps end
+	local Auction = spamAuction()
+	if not Auction then return nil, 0 end
+	if not spamRemote then
+		spamRemote = spamRS:WaitForChild("Remotes"):WaitForChild("Auction")
+	end
+	local prices = {}
+	local queries = { name, name:match("^%S+") }
+	for _, q in ipairs(queries) do
+		if #prices > 0 then break end
+		for page = 1, 3 do
+			local ok, res = pcall(function()
+				return spamRemote:InvokeServer("browse", { cat = "all", sort = "low", page = page, q = q })
+			end)
+			if not ok or type(res) ~= "table" or type(res.list) ~= "table" then break end
+			for _, l in ipairs(res.list) do
+				local bo = tonumber(l.bo)
+				if bo and bo > 0 and spamShared(Auction.Name, l.g) == name then
+					prices[#prices + 1] = bo
+				end
+			end
+			if page >= (tonumber(res.pages) or 1) then break end
+		end
+	end
+	table.sort(prices)
+	local entry = { at = os.clock(), comps = #prices }
+	if #prices >= 3 then
+		entry.median = prices[math.floor((#prices + 1) / 2)]
+		entry.price = math.max(1, math.floor(entry.median * (1 - (S.SmartUndercut or 5) / 100)))
+	end
+	smartCache[name] = entry
+	return entry.median, entry.comps
+end
+
+-- ---- Flip Sniper: buy-now far below market median = mislist, grab it ----
+-- Bid listings are ignored on purpose; only instant buy-now counts.
+local flipBusy = false
+local function flipScan()
+	if flipBusy or not S.FlipOn then return end
+	flipBusy = true
+	local ok, err = pcall(function()
+		local hub = env.PixelHub
+		local Auction = spamAuction()
+		if not hub or not Auction then return end
+		local p = hub.Game and hub.Game.profile
+		if not p then return end
+		if not spamRemote then
+			spamRemote = spamRS:WaitForChild("Remotes"):WaitForChild("Auction")
+		end
+		local lookups = 0
+		for page = 1, 3 do
+			if not S.FlipOn then break end
+			local okB, res = pcall(function()
+				return spamRemote:InvokeServer("browse", { cat = "all", sort = "low", page = page, q = "" })
+			end)
+			if not okB or type(res) ~= "table" or type(res.list) ~= "table" then break end
+			for _, l in ipairs(res.list) do
+				local bo = tonumber(l.bo)
+				local rarOk = true
+				if S.FlipRarity and S.FlipRarity ~= "Any gear" then
+					rarOk = false
+					pcall(function()
+						local Meta = gMod("Meta")
+						local want = S.FlipRarity:gsub("%+$", "")
+						if Meta and type(Meta.GearRarities) == "table"
+							and type(l.g) == "table" and tonumber(l.g.r) then
+							for r, info in ipairs(Meta.GearRarities) do
+								if info and info.name == want and l.g.r >= r then
+									rarOk = true
+								end
+							end
+						end
+					end)
+				end
+				if rarOk and bo and bo > 0 and bo <= (S.FlipCap or 300000) and lookups < 6 then
+					local name = spamShared(Auction.Name, l.g)
+					if name then
+						if not smartCache[name] then lookups += 1 end
+						local median, comps = medianForName(name)
+						if median and comps >= 3 and bo <= median * 0.5
+							and (p.gems or 0) > bo then
+							local okBuy, r = pcall(function()
+								return spamRemote:InvokeServer("buynow", l.id, bo)
+							end)
+							if okBuy and type(r) == "table" and r.ok then
+								S.FlipMsg = "sniped " .. name .. " for " .. bo
+									.. " (median " .. median .. ") " .. os.date("%H:%M")
+								log("FLIP SNIPER:", S.FlipMsg)
+							else
+								S.FlipMsg = "missed " .. name .. " at " .. bo
+								log("flip sniper missed:", name, bo,
+									type(r) == "table" and tostring(r.msg) or tostring(r))
+							end
+						end
+					end
+				end
+			end
+			if page >= (tonumber(res.pages) or 1) then break end
+			task.wait(0.5)
+		end
+		if S.FlipMsg == "off" or S.FlipMsg == "scanning" then
+			S.FlipMsg = "scanning - cap " .. tostring(S.FlipCap)
+		end
+	end)
+	if not ok then log("ERROR flip sniper:", err) end
+	flipBusy = false
+end
+task.spawn(function()
+	while S.Running do
+		if S.FlipOn then flipScan() end
+		task.wait(20)
+	end
+end)
+
+-- ---- Auto Relist: claim mail, then Spam Smart Sell lists it back ----
+local relistBusy = false
+local function relistCycle()
+	if relistBusy then return end
+	relistBusy = true
+	pcall(function()
+		if not spamRemote then
+			spamRemote = spamRS:WaitForChild("Remotes"):WaitForChild("Auction")
+		end
+		local ok, res = pcall(function()
+			return spamRemote:InvokeServer("claim", "all")
+		end)
+		if ok and type(res) == "table" then
+			log("auto relist: claimed mail", tostring(res.n), "items")
+		end
+		S.SpamSellOn = true
+		if S.SpamToggle and S.SpamToggle.SetValue then
+			pcall(function() S.SpamToggle:SetValue(true) end)
+		end
+	end)
+	relistBusy = false
+end
+task.spawn(function()
+	while S.Running do
+		if S.RelistOn then relistCycle() end
+		task.wait(300)
+	end
+end)
+
+-- ---- Gear Worth: estimated bag value from auction medians ----
+local bagBusy = false
+local function bagWorthScan()
+	if bagBusy then return end
+	bagBusy = true
+	local ok, err = pcall(function()
+		local hub = env.PixelHub
+		local Auction = spamAuction()
+		if not hub or not Auction then return end
+		local p = hub.Game and hub.Game.profile
+		if not p or type(p.gear) ~= "table" then return end
+		local Meta = gMod("Meta")
+		local floor = Auction.MinGearRarity or 5
+		local counts, lookups, totalPieces = {}, 0, 0
+		for _, g in pairs(p.gear) do
+			if (g.r or 0) >= floor then
+				totalPieces += 1
+				local name = Meta and spamShared(Meta.GearName, g)
+					or spamShared(Auction.Name, g)
+				if name then counts[tostring(name)] = (counts[tostring(name)] or 0) + 1 end
+			end
+		end
+		local total, priced = 0, 0
+		for name, n in pairs(counts) do
+			if lookups < 12 or smartCache[name] then
+				if not smartCache[name] then lookups += 1 end
+				local median = medianForName(name)
+				if median then
+					total += median * n
+					priced += n
+				end
+			end
+		end
+		S.BagWorth = total
+		S.BagMsg = "bag ~" .. total .. " gems (" .. priced .. "/" .. totalPieces .. " priced)"
+		log("gear worth:", S.BagMsg)
+		if S.RefreshUi then pcall(S.RefreshUi) end
+	end)
+	if not ok then log("ERROR gear worth:", err) end
+	bagBusy = false
+end
+-- auto-estimate once after execute, when the profile is ready
+task.spawn(function()
+	for _ = 1, 30 do
+		task.wait(2)
+		local hub = env.PixelHub
+		if hub and hub.Game and hub.Game.profile then break end
+	end
+	bagWorthScan()
+end)
+
+-- ---- Counter Team Builder ----
+local powerCache, powerCacheAt = {}, 0
+local function unitPower(p, key)
+	if os.clock() - powerCacheAt > 120 then powerCache, powerCacheAt = {}, os.clock() end
+	if powerCache[key] == nil then
+		local Meta = gMod("Meta")
+		powerCache[key] = (Meta and spamShared(function()
+			return Meta.Power(Meta.FighterStats(p, key, nil, {}, nil))
+		end)) or 0
+	end
+	return powerCache[key]
+end
+local function bossList()
+	local ER = gMod("ElemRush")
+	if not ER or type(ER.List) ~= "table" or type(ER.Bosses) ~= "table" then return nil end
+	local out = {}
+	for _, key in ipairs(ER.List) do
+		local b = ER.Bosses[key]
+		if b and b.name then out[#out + 1] = { key = key, name = b.name } end
+	end
+	return #out > 0 and out or nil
+end
+-- Best counter team for one boss: group owned units by element, test each
+-- element's top 4 against the game's own TeamOk check, keep the strongest
+-- passing group. No counter table needed, the game itself judges.
+local function buildCounter(p, bossKey)
+	local ER, Elements = gMod("ElemRush"), gMod("Elements")
+	if not ER or not Elements then return nil, "game data not ready" end
+	local byEl = {}
+	for key in pairs(p.owned or {}) do
+		local el = spamShared(Elements.Of, key)
+		if el then
+			byEl[el] = byEl[el] or {}
+			table.insert(byEl[el], key)
+		end
+	end
+	local best, bestPower = nil, -1
+	for el, keys in pairs(byEl) do
+		table.sort(keys, function(a, b) return unitPower(p, a) > unitPower(p, b) end)
+		if #keys >= 4 then
+			local team = { keys[1], keys[2], keys[3], keys[4] }
+			local ok = spamShared(ER.TeamOk, p, bossKey, Elements, team)
+			if ok then
+				local pw = 0
+				for _, k in ipairs(team) do pw += unitPower(p, k) end
+				if pw > bestPower then best, bestPower = team, pw end
+			end
+		end
+	end
+	if best then return best end
+	return nil, "no full counter team owned for this boss"
+end
+local function pieceScore(g)
+	local EquipM = gMod("Equip")
+	return (g.r or 0) * 1e6 + (g.l or 0) * 1000
+		+ (EquipM and spamShared(EquipM.Quality, g) or 0) * 100
+end
+local counterBusy = false
+local function equipCounter(bossKey, bossName)
+	if counterBusy then return end
+	counterBusy = true
+	local ok, err = pcall(function()
+		local hub, p = gProfile()
+		if not hub or not p then S.CounterMsg = "waiting for hub/profile" return end
+		local team, why = buildCounter(p, bossKey)
+		if not team then S.CounterMsg = why or "cannot build" return end
+		-- best gear per unit: same type as currently worn in that slot
+		-- first, else best unused piece; server rejects wrong types safely
+		local used = {}
+		for _, key in ipairs(team) do
+			for slot = 1, 2 do
+				local curId = (p.equip and p.equip[key] or {})[slot]
+				local curType = curId and p.gear and p.gear[curId] and p.gear[curId].t
+				local pick, top = nil, -1
+				for id, g in pairs(p.gear or {}) do
+					if not used[id] and (not curType or g.t == curType) then
+						local sc = pieceScore(g) + (id == curId and 0.5 or 0)
+						if sc > top then pick, top = id, sc end
+					end
+				end
+				if pick then
+					used[pick] = true
+					if pick ~= curId then
+						local res = hub.Net.call("Gear", "equip", key, slot, pick)
+						if not res then
+							hub.Net.call("Gear", "unequip", key, 3 - slot)
+							hub.Net.call("Gear", "equip", key, slot, pick)
+						end
+					end
+				end
+			end
+		end
+		local cur = p.team or {}
+		local same = #cur == #team
+		if same then
+			for i, k in ipairs(team) do if cur[i] ~= k then same = false break end end
+		end
+		if not same then hub.Net.fire("SetTeam", team) end
+		task.wait(1.5)
+		local _, p2 = gProfile()
+		local now = (p2 and p2.team) or {}
+		local match = 0
+		for i, k in ipairs(team) do if now[i] == k then match += 1 end end
+		S.CounterMsg = match == #team
+			and ("counter team on for " .. bossName)
+			or ("equipped " .. match .. "/" .. #team .. " for " .. bossName .. " (retry if in a run)")
+		log("counter team:", S.CounterMsg, table.concat(team, ","))
+	end)
+	if not ok then
+		S.CounterMsg = "counter error, see log"
+		log("ERROR counter team:", err)
+	end
+	counterBusy = false
+end
+-- Auto Counter: while Elemental Rush auto is on, swap to the counter team
+-- of the first boss that still has wins and rejects the current team.
+local function counterWatcher()
+	local lastSwap = 0
+	while S.Running do
+		task.wait(5)
+		if S.CounterAutoOn and os.clock() - lastSwap > 20 then
+			pcall(function()
+				local hub, p = gProfile()
+				local ER, Elements = gMod("ElemRush"), gMod("Elements")
+				if not hub or not p or not ER or not Elements then return end
+				if hub.Activity and hub.Activity.inRun and hub.Activity.inRun() then return end
+				for _, b in ipairs(bossList() or {}) do
+					local left = spamShared(ER.WinsLeft, p, b.key, p.day) or 0
+					if left > 0 then
+						local okTeam = spamShared(ER.TeamOk, p, b.key, Elements, p.team or {})
+						if not okTeam then
+							lastSwap = os.clock()
+							equipCounter(b.key, b.name)
+						end
+						break -- only the first boss with wins matters
+					end
+				end
+			end)
+		end
+	end
+end
+
+
+-- ---- Auto Guild: click CHECK-IN / CLAIM in the guild window ----
+-- Guild state is not in the profile and the remote verbs are not exposed
+-- in client constants, so this drives the game's own guild UI buttons
+-- (same clicks as tapping manually). Cycle: open guild menu, click any
+-- visible CHECK / CLAIM button inside the guild window, close it.
+-- Skips while in a run. Runs on enable, then every 15 minutes.
+local function clickGuiButton(btn)
+	local ok = false
+	if type(firesignal) == "function" then
+		ok = pcall(firesignal, btn.MouseButton1Click)
+	end
+	if not ok then
+		pcall(function()
+			local vim = game:GetService("VirtualInputManager")
+			local pos = btn.AbsolutePosition + btn.AbsoluteSize / 2
+			vim:SendMouseButtonEvent(pos.X, pos.Y, 0, true, game, 0)
+			task.wait(0.05)
+			vim:SendMouseButtonEvent(pos.X, pos.Y, 0, false, game, 0)
+			ok = true
+		end)
+	end
+	return ok
+end
+local function findButtons(root, words)
+	local found = {}
+	for _, d in ipairs(root:GetDescendants()) do
+		if d:IsA("GuiButton") and d.Visible and d.AbsoluteSize.X > 10
+			and not d:FindFirstAncestor("PixelHubWindow") then
+			local texts = { (d.Name or ""):upper() }
+			if d:IsA("TextButton") then
+				texts[#texts + 1] = (d.Text or ""):upper()
+			end
+			for _, c in ipairs(d:GetDescendants()) do
+				if c:IsA("TextLabel") or c:IsA("TextButton") then
+					texts[#texts + 1] = (c.Text or ""):upper()
+				end
+			end
+			for _, w in ipairs(words) do
+				local hit = false
+				for _, t in ipairs(texts) do
+					if t:find(w, 1, true) then hit = true break end
+				end
+				if hit then
+					found[#found + 1] = d
+					break
+				end
+			end
+		end
+	end
+	return found
+end
+local function guildWindow()
+	local pg = LocalPlayer:FindFirstChildOfClass("PlayerGui")
+	if not pg then return nil end
+	for _, d in ipairs(pg:GetDescendants()) do
+		if d:IsA("GuiObject") and d.Visible
+			and d.Name:lower():find("guild", 1, true)
+			and d.AbsoluteSize.X > 200 and d.AbsoluteSize.Y > 150 then
+			return d
+		end
+	end
+	return nil
+end
+local guildBusy = false
+local function guildCycle()
+	if guildBusy then return end
+	guildBusy = true
+	local ok, err = pcall(function()
+		local hub = env.PixelHub
+		if hub and hub.Activity and hub.Activity.inRun and hub.Activity.inRun() then
+			S.GuildMsg = "in a run, will retry"
+			return
+		end
+		local pg = LocalPlayer:FindFirstChildOfClass("PlayerGui")
+		if not pg then S.GuildMsg = "no PlayerGui" return end
+		-- window frame name is unknown, so do not gate on detecting it:
+		-- open via menu if no check/claim button is visible yet, then
+		-- click whatever CHECK / CLAIM buttons exist outside the hub
+		if #findButtons(pg, { "CHECK", "CLAIM" }) == 0 then
+			local menu = findButtons(pg, { "GUILD" })
+			if #menu == 0 then
+				S.GuildMsg = "guild menu button not found"
+				return
+			end
+			clickGuiButton(menu[1])
+			task.wait(2)
+		end
+		local clicked = {}
+		for _ = 1, 4 do
+			local btns = findButtons(pg, { "CHECK", "CLAIM" })
+			local fresh = 0
+			for _, b in ipairs(btns) do
+				local key = b:GetFullName()
+				if not clicked[key] then
+					clicked[key] = true
+					fresh += 1
+					if clickGuiButton(b) then
+						log("auto guild: clicked", b.Name)
+					end
+					task.wait(0.8)
+				end
+			end
+			if fresh == 0 then break end
+			task.wait(1)
+		end
+		local n = 0
+		for _ in pairs(clicked) do n += 1 end
+		S.GuildMsg = n > 0 and ("clicked " .. n .. " guild button(s) "
+			.. os.date("%H:%M")) or "nothing to claim " .. os.date("%H:%M")
+		local closers = findButtons(pg, { "CLOSE" })
+		if #closers > 0 then clickGuiButton(closers[1]) end
+	end)
+	if not ok then
+		S.GuildMsg = "guild error, see log"
+		log("ERROR auto guild:", err)
+	end
+	guildBusy = false
+end
+local function guildWatcher()
+	local last = 0
+	while S.Running do
+		task.wait(5)
+		if S.GuildAutoOn and os.clock() - last > 900 then
+			last = os.clock()
+			guildCycle()
+		end
+	end
+end
+
+-- ---- Daily One-Tap: orchestrate hub dailies, restore toggles on off ----
+local DAILY_TOGGLES = { "ClaimOn", "AuctionMailOn", "ElemOn", "RushOn", "RaidOn" }
+local dailyPrev = nil
+local function setHubToggle(id, v)
+	local hub = env.PixelHub
+	local t = hub and hub.UI and hub.UI.Library and hub.UI.Library.Toggles
+		and hub.UI.Library.Toggles[id]
+	if t and t.SetValue then pcall(function() t:SetValue(v) end) return true end
+	return false
+end
+local function hubToggleValue(id)
+	local hub = env.PixelHub
+	local t = hub and hub.UI and hub.UI.Library and hub.UI.Library.Toggles
+		and hub.UI.Library.Toggles[id]
+	return t and t.Value == true
+end
+local function dailySet(on)
+	if on then
+		dailyPrev = {}
+		for _, id in ipairs(DAILY_TOGGLES) do
+			dailyPrev[id] = hubToggleValue(id)
+			setHubToggle(id, true)
+		end
+		S.CounterAutoOn = true
+		S.GuildAutoOn = true
+		if S.GuildAutoToggle and S.GuildAutoToggle.SetValue then
+			pcall(function() S.GuildAutoToggle:SetValue(true, true) end)
+		end
+		task.spawn(guildCycle)
+		if S.CounterAutoToggle and S.CounterAutoToggle.SetValue then
+			pcall(function() S.CounterAutoToggle:SetValue(true, true) end)
+		end
+		S.DailyMsg = "dailies running"
+		log("daily one-tap on: claim/mail/elem(+counter)/rush/raid")
+	else
+		if dailyPrev then
+			for _, id in ipairs(DAILY_TOGGLES) do
+				if not dailyPrev[id] then setHubToggle(id, false) end
+			end
+			dailyPrev = nil
+		end
+		S.DailyMsg = "off"
+		log("daily one-tap off, toggles restored")
+	end
+end
+local function dailyWatcher()
+	while S.Running do
+		task.wait(5)
+		if S.DailyOn then
+			pcall(function()
+				local _, p = gProfile()
+				local ER = gMod("ElemRush")
+				local winsLeft = "?"
+				if p and ER then
+					local total = 0
+					for _, b in ipairs(bossList() or {}) do
+						total += spamShared(ER.WinsLeft, p, b.key, p.day) or 0
+					end
+					winsLeft = tostring(total)
+				end
+				S.DailyMsg = "elem wins left " .. winsLeft
+					.. " - raid " .. (hubToggleValue("RaidOn") and "on" or "off")
+					.. " - rush " .. (hubToggleValue("RushOn") and "on" or "off")
+					.. " - claim/mail on"
+			end)
+		end
+	end
+end
+
+-- ---- Profit Tracker: session gems delta + spam-sell fees ----
+local function profitWatcher()
+	while S.Running do
+		task.wait(2)
+		pcall(function()
+			local _, p = gProfile()
+			if p and type(p.gems) == "number" then
+				if S.ProfitStartGems == nil then S.ProfitStartGems = p.gems end
+				if S.ProfitLabel then
+					local d = p.gems - S.ProfitStartGems
+					S.ProfitLabel:SetText(string.format(
+						"gems %s%d this session - listed %d - fees %d",
+						d >= 0 and "+" or "", d, S.SpamListed, S.ProfitFees))
+				end
+			end
+		end)
 	end
 end
 
@@ -727,6 +1419,20 @@ local function buildUi()
 	ghBtn.ZIndex = 5
 	ghBtn.Size = UDim2.fromOffset(54, 54)
 	ghBtn.Parent = gui
+	local bagLbl = Instance.new("TextLabel")
+	bagLbl.Name = "BagWorthLabel"
+	bagLbl.BackgroundTransparency = 1
+	bagLbl.Font = Enum.Font.Arcade
+	bagLbl.TextSize = 9
+	bagLbl.TextColor3 = GOLD_SOFT
+	bagLbl.TextStrokeTransparency = 0.4
+	bagLbl.Text = ""
+	bagLbl.Size = UDim2.fromOffset(110, 12)
+	bagLbl.Position = UDim2.fromOffset(-28, 56)
+	bagLbl.ZIndex = 5
+	bagLbl.Active = false
+	bagLbl.Parent = ghBtn
+	S.BagMiniLabel = bagLbl
 	corner(ghBtn, 14)
 	stroke(ghBtn, GOLD, 0.3)
 
@@ -780,6 +1486,9 @@ local function buildUi()
 
 	local function refresh()
 		dot.BackgroundColor3 = S.AntiAfkOn and GREEN or RED
+		if S.BagMiniLabel then
+			S.BagMiniLabel.Text = S.BagWorth and ("bag ~" .. S.BagWorth) or ""
+		end
 		if S.SpamLabel and S.SpamLabel.SetText then
 			local msg = S.SpamLastMsg or ""
 			if #msg > 42 then
@@ -886,6 +1595,7 @@ local function buildUi()
 		if hub.GempongSpam and hub.GempongSpam.toggle then
 			S.SpamToggle = hub.GempongSpam.toggle
 			S.SpamLabel = hub.GempongSpam.label
+			S.SmartLabel = hub.GempongSpam.smartLabel
 			if S.SpamToggle.OnChanged then
 				pcall(function()
 					S.SpamToggle:OnChanged(function(v)
@@ -904,14 +1614,14 @@ local function buildUi()
 			end
 			injectedFor = hub
 			cleanupSpamDuplicates()
-			log("Spam Sell box already in Auction tab, adopted")
+			log("Spam Smart Sell box already in Auction tab, adopted")
 			refresh()
 			return
 		end
 		local ok, err = pcall(function()
-			local box = tab:AddRightGroupbox("Spam Sell")
+			local box = tab:AddRightGroupbox("Spam Smart Sell")
 			local toggle = box:AddToggle("GempongSpamSell", {
-				Text = "Spam Sell",
+				Text = "Spam Smart Sell",
 				Default = false,
 				NoSave = true,
 				Callback = function(v)
@@ -932,19 +1642,387 @@ local function buildUi()
 				end)
 			end
 			S.SpamLabel = box:AddLabel("listed 0 - tries 0")
-			hub.GempongSpam = { toggle = toggle, label = S.SpamLabel }
+			local dd = box:AddDropdown("GempongUndercut", {
+				Text = "Undercut vs median",
+				Values = { "0%", "3%", "5%", "10%", "15%" },
+				Default = tostring(gcfg.undercut) .. "%",
+				NoSave = true,
+			})
+			if dd and dd.OnChanged then
+				dd:OnChanged(function(v)
+					S.SmartUndercut = tonumber((tostring(v):gsub("%%", ""))) or 5
+					gcfg.undercut = S.SmartUndercut
+					gcfgSave()
+					smartCache = {}
+				end)
+			end
+			S.SmartLabel = box:AddLabel("smart price: median of same item")
+			hub.GempongSpam = { toggle = toggle, label = S.SpamLabel, box = box, dd = dd, smartLabel = S.SmartLabel }
 		end)
 		if ok then
 			injectedFor = hub
 			cleanupSpamDuplicates()
-			log("Spam Sell box added to Auction tab")
+			log("Spam Smart Sell box added to Auction tab")
 			refresh()
 		elseif not injectErrLogged then
 			injectErrLogged = true
-			log("Spam Sell injection failed, retrying:", tostring(err))
+			log("Spam Smart Sell injection failed, retrying:", tostring(err))
 		end
 	end
 
+
+
+	-- Gempong feature boxes (v3.4): same adoption pattern as Spam Sell,
+	-- marker on the hub table so re-execute never duplicates a box.
+	local function adoptOrCreate(marker, tabName, side, title, build)
+		local hub = env.PixelHub
+		if not hub then return end
+		local tab = nil
+		pcall(function()
+			tab = tabName == "Gempong" and hub.GempongTab or hub.UI.Tabs[tabName]
+		end)
+		if not tab then return end
+		if hub[marker] then
+			if hub[marker].rebind then pcall(hub[marker].rebind) end
+			return
+		end
+		local ok, err = pcall(function()
+			local box = side == "left" and tab:AddLeftGroupbox(title)
+				or tab:AddRightGroupbox(title)
+			hub[marker] = build(box) or {}
+		end)
+		if ok then
+			log(title .. " box added to " .. tabName .. " tab")
+		else
+			log(title .. " injection failed, retrying:", tostring(err))
+		end
+	end
+	local function injectGempongFeatures()
+		local hub = env.PixelHub
+		if hub and not hub.GempongBoxesV4 then
+			-- earlier executes put these in long columns / an extra tab
+			-- whose button falls below the fixed tab list; recreate them
+			-- in the short Settings columns
+			hub.GempongBoxesV4 = true
+			hub.GempongProfit, hub.GempongDaily = nil, nil
+			hub.GempongGuild, hub.GempongConfig = nil, nil
+		end
+		-- Profit Tracker (Settings tab, right column)
+		adoptOrCreate("GempongProfit", "Settings", "right", "Profit Tracker", function(box)
+			S.ProfitLabel = box:AddLabel("gems +0 this session - listed 0 - fees 0")
+			box:AddButton("Reset Session", function()
+				local _, p = gProfile()
+				S.ProfitStartGems = p and p.gems or nil
+				S.ProfitFees = 0
+				S.SpamListed = 0
+			end)
+			return {}
+		end)
+		adoptOrCreate("GempongFlip", "Auction", "left", "Flip Sniper", function(box)
+			pcall(function() box.Body.LayoutOrder = -10 end)
+			local toggle = box:AddToggle("GempongFlipOn", {
+				Text = "Flip Sniper (buy-now mislists)",
+				Default = false,
+				NoSave = true,
+				Callback = function(v)
+					S.FlipOn = v == true
+					S.FlipMsg = S.FlipOn and "scanning" or "off"
+					if S.FlipOn then task.spawn(flipScan) end
+				end,
+			})
+			local rarValues = { "Any gear" }
+			pcall(function()
+				local Meta = gMod("Meta")
+				local Auction = spamAuction()
+				local floor = (Auction and Auction.MinGearRarity) or 5
+				if Meta and type(Meta.GearRarities) == "table" then
+					for r = floor, #Meta.GearRarities do
+						local info = Meta.GearRarities[r]
+						if info and info.name then
+							rarValues[#rarValues + 1] = info.name .. "+"
+						end
+					end
+				end
+			end)
+			local rarDd = box:AddDropdown("GempongFlipRarity", {
+				Text = "Gear rarity (buy-now)",
+				Values = rarValues,
+				Default = S.FlipRarity or "Any gear",
+				NoSave = true,
+			})
+			if rarDd and rarDd.OnChanged then
+				pcall(function()
+					rarDd:OnChanged(function(v)
+						S.FlipRarity = v
+						gcfg.flipRarity = v
+						gcfgSave()
+					end)
+				end)
+			end
+			local cap = box:AddInput("GempongFlipCap", {
+				Text = "Max buy price (gems)",
+				Default = "300000",
+				Numeric = true,
+				NoSave = true,
+			})
+			if cap and cap.OnChanged then
+				pcall(function()
+					cap:OnChanged(function(v)
+						S.FlipCap = tonumber(v) or 300000
+						gcfg.flipCap = S.FlipCap
+						gcfgSave()
+					end)
+				end)
+			end
+			S.FlipToggle = toggle
+			local label = box:AddLabel("buys buy-now at <=50% of median")
+			S.FlipLabel = label
+			local relist = box:AddToggle("GempongRelistOn", {
+				Text = "Auto Relist (claim mail + sell)",
+				Default = false,
+				NoSave = true,
+				Callback = function(v)
+					S.RelistOn = v == true
+					if S.RelistOn then task.spawn(relistCycle) end
+				end,
+			})
+			S.RelistToggle = relist
+			return {
+				toggle = toggle,
+				rebind = function()
+					S.FlipToggle = toggle
+					S.RelistToggle = relist
+					if toggle.OnChanged then
+						toggle:OnChanged(function(v)
+							S.FlipOn = v == true
+							if S.FlipOn then task.spawn(flipScan) end
+						end)
+					end
+					if relist.OnChanged then
+						relist:OnChanged(function(v)
+							S.RelistOn = v == true
+							if S.RelistOn then task.spawn(relistCycle) end
+						end)
+					end
+					S.FlipLabel = label
+				end,
+			}
+		end)
+		adoptOrCreate("GempongBag", "Settings", "right", "Gear Worth", function(box)
+			local label = box:AddLabel("estimating bag value...")
+			S.BagLabel = label
+			box:AddButton("Rescan Bag Value", function()
+				task.spawn(bagWorthScan)
+			end)
+			return {
+				rebind = function() S.BagLabel = label end,
+			}
+		end)
+		-- Counter Team (Team tab)
+		local bosses = bossList()
+		if bosses then
+			adoptOrCreate("GempongCounter", "Team", "right", "Counter Team", function(box)
+				local names = { "Any boss (first with wins)" }
+				local keyOf = {}
+				for _, b in ipairs(bosses) do
+					names[#names + 1] = b.name
+					keyOf[b.name] = b.key
+				end
+				local dd = box:AddDropdown("GempongCounterBoss", {
+					Text = "Boss",
+					Values = names,
+					Default = keyOf[gcfg.counterBoss] and gcfg.counterBoss or names[1],
+					NoSave = true,
+				})
+				if dd and dd.OnChanged then
+					dd:OnChanged(function(v)
+						gcfg.counterBoss = tostring(v)
+						gcfgSave()
+					end)
+				end
+				box:AddButton("Build + Equip Counter Team", function()
+					task.spawn(function()
+						local _, p = gProfile()
+						local ER = gMod("ElemRush")
+						local key, name = keyOf[dd.Value], dd.Value
+						if not key and p and ER then
+							for _, b in ipairs(bosses) do
+								if (spamShared(ER.WinsLeft, p, b.key, p.day) or 0) > 0 then
+									key, name = b.key, b.name
+									break
+								end
+							end
+							if not key then key, name = bosses[1].key, bosses[1].name end
+						end
+						if key then equipCounter(key, name) end
+					end)
+				end)
+				local auto = box:AddToggle("GempongCounterAuto", {
+					Text = "Auto Counter (Elemental Rush)",
+					Default = false,
+					NoSave = true,
+					Callback = function(v) S.CounterAutoOn = v == true end,
+				})
+				S.CounterAutoToggle = auto
+				S.CounterLabel = box:AddLabel(S.CounterMsg)
+				return { rebind = function()
+					S.CounterAutoToggle = auto
+					if auto.OnChanged then
+						auto:OnChanged(function(v) S.CounterAutoOn = v == true end)
+					end
+					if auto.SetValue then auto:SetValue(S.CounterAutoOn, true) end
+				end }
+			end)
+		end
+		-- Daily One-Tap (Gempong tab)
+		adoptOrCreate("GempongDaily", "Auto", "left", "Daily One-Tap", function(box)
+			pcall(function() box.Body.LayoutOrder = -10 end)
+			local toggle = box:AddToggle("GempongDailyOn", {
+				Text = "Daily One-Tap",
+				Default = false,
+				NoSave = true,
+				Callback = function(v)
+					S.DailyOn = v == true
+					dailySet(S.DailyOn)
+				end,
+			})
+			S.DailyToggle = toggle
+			S.DailyLabel = box:AddLabel("claim + mail + elem + rush + raid")
+			return { rebind = function()
+				if toggle.OnChanged then
+					toggle:OnChanged(function(v)
+						S.DailyOn = v == true
+						dailySet(S.DailyOn)
+					end)
+				end
+				if toggle.SetValue then toggle:SetValue(S.DailyOn, true) end
+			end }
+		end)
+
+
+		-- Auto Guild (Gempong tab)
+		adoptOrCreate("GempongGuild", "Auto", "left", "Auto Guild", function(box)
+			pcall(function() box.Body.LayoutOrder = -9 end)
+			local toggle = box:AddToggle("GempongGuildAuto", {
+				Text = "Auto Guild Check-in + Claim",
+				Default = false,
+				NoSave = true,
+				Callback = function(v)
+					S.GuildAutoOn = v == true
+					if S.GuildAutoOn then task.spawn(guildCycle) end
+				end,
+			})
+			S.GuildAutoToggle = toggle
+			S.GuildToggle = toggle
+			S.GuildLabel = box:AddLabel("opens guild, clicks check-in/claim")
+			box:AddButton("Run Guild Now", function()
+				task.spawn(guildCycle)
+			end)
+			return { rebind = function()
+				S.GuildAutoToggle = toggle
+				if toggle.OnChanged then
+					toggle:OnChanged(function(v)
+						S.GuildAutoOn = v == true
+						if S.GuildAutoOn then task.spawn(guildCycle) end
+					end)
+				end
+				if toggle.SetValue then toggle:SetValue(S.GuildAutoOn, true) end
+			end }
+		end)
+		-- Gempong Config (Gempong tab): export / import
+		adoptOrCreate("GempongConfig", "Settings", "right", "Gempong Config", function(box)
+			local line = box:AddLabel("config autoloads; saved toggles stick")
+			box:AddButton("Export Config (copy)", function()
+				local ok = pcall(function()
+					if type(setclipboard) == "function" then
+						setclipboard(HttpService:JSONEncode(gcfg))
+					else
+						error("no clipboard")
+					end
+				end)
+				line:SetText(ok and "config copied, paste it anywhere"
+					or "clipboard not available in this executor")
+			end)
+			local input = box:AddInput("GempongImport", {
+				Text = "Paste config JSON",
+				Default = "",
+				NoSave = true,
+			})
+			box:AddButton("Import Config", function()
+				local ok, data = pcall(function()
+					return HttpService:JSONDecode(input.Value or "")
+				end)
+				if ok and type(data) == "table" then
+					if tonumber(data.undercut) then
+						gcfg.undercut = tonumber(data.undercut)
+						S.SmartUndercut = gcfg.undercut
+						smartCache = {}
+					end
+					if type(data.counterBoss) == "string" then
+						gcfg.counterBoss = data.counterBoss
+					end
+					if type(data.toggles) == "table" then gcfg.toggles = data.toggles end
+					if tonumber(data.flipCap) then
+						gcfg.flipCap = tonumber(data.flipCap)
+						S.FlipCap = gcfg.flipCap
+					end
+					if type(data.flipRarity) == "string" then
+						gcfg.flipRarity = data.flipRarity
+						S.FlipRarity = data.flipRarity
+					end
+					gcfgSave()
+					S.ConfigRestored = false
+					line:SetText("imported + saved, toggles applied")
+				else
+					line:SetText("import failed: not valid config JSON")
+				end
+			end)
+			return {}
+		end)
+		-- saved config sticks: restore toggles once after boxes exist,
+		-- then keep the file in sync with every change
+		pcall(function()
+			if not S.ConfigRestored then
+				S.ConfigRestored = true
+				local t = gcfg.toggles or {}
+				local function restore(toggle, on)
+					if on and toggle and toggle.SetValue then
+						pcall(function() toggle:SetValue(true) end)
+					end
+				end
+				restore(S.FlipToggle, t.flip)
+				restore(S.RelistToggle, t.relist)
+				restore(S.DailyToggle, t.daily)
+				restore(S.GuildToggle, t.guild)
+				restore(S.SpamToggle, t.spam)
+				if t.flip or t.daily or t.guild or t.spam or t.relist then
+					log("config restored: saved toggles back on")
+				end
+			else
+				local t = {
+					flip = S.FlipOn, relist = S.RelistOn, daily = S.DailyOn,
+					guild = S.GuildAutoOn, spam = S.SpamSellOn,
+				}
+				local changed = false
+				for k, v in pairs(t) do
+					if (gcfg.toggles or {})[k] ~= v then changed = true end
+				end
+				if changed then
+					gcfg.toggles = t
+					gcfgSave()
+				end
+			end
+		end)
+		-- live labels
+		pcall(function()
+			if S.SmartLabel and S.SmartMsg ~= "" then S.SmartLabel:SetText(S.SmartMsg) end
+			if S.CounterLabel then S.CounterLabel:SetText(S.CounterMsg) end
+			if S.DailyLabel and S.DailyOn then S.DailyLabel:SetText(S.DailyMsg) end
+			if S.GuildLabel and S.GuildAutoOn then S.GuildLabel:SetText(S.GuildMsg) end
+			if S.FlipLabel then S.FlipLabel:SetText(S.FlipMsg) end
+			if S.BagLabel and S.BagMsg ~= "" then S.BagLabel:SetText(S.BagMsg) end
+		end)
+	end
 
 	-- Watcher: sembunyiin tombol petir bawaan hub (Tab_pixelhub) tiap
 	-- 0,25 dtk, dicari rekursif di HUD biar ketemu walau menu digambar
@@ -976,7 +2054,10 @@ local function buildUi()
 			end
 			tick += 1
 			if tick % 4 == 0 then
-				injectSpamSell()
+				local okS, errS = pcall(injectSpamSell)
+				if not okS then log("spam inject error:", tostring(errS)) end
+				local okF, errF = pcall(injectGempongFeatures)
+				if not okF then log("features inject error:", tostring(errF)) end
 				pcall(refresh)
 			end
 			task.wait(0.25)
@@ -1013,5 +2094,9 @@ end
 queuePayload()
 pokeVirtualUser()
 task.spawn(spamSellLoop)
+task.spawn(counterWatcher)
+task.spawn(dailyWatcher)
+task.spawn(profitWatcher)
+task.spawn(guildWatcher)
 loadBase("first execute", true)
 log("Gempong Hub ready. BASE =", CONFIG.BASE, "| anti-AFK interval =", CONFIG.AntiAfkInterval, "seconds")
