@@ -1726,6 +1726,7 @@ local function buildUi()
 	-- back flow the hub raid module uses, boss key "krampus".
 	local function krampusStart()
 		if not S.KrampusOn or S.KrampusBusy then return end
+		setHubToggle("RaidOn", false)
 		S.KrampusBusy = true
 		task.spawn(function()
 			local hub = env.PixelHub
