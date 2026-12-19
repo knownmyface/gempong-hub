@@ -216,7 +216,7 @@ local function queuePayload()
 	-- dari config tersimpan script aslinya (pixel autoload / Kero config.json).
 	local body = table.concat({
 		"local e=(type(getgenv)=='function' and getgenv()) or _G ",
-		"if e.APLAntiDCQueuedBoot then return end e.APLAntiDCQueuedBoot=true ",
+		"e.APLAntiDCQueuedBoot=nil ",
 		-- habis rejoin: tidak ada pill nempel; payload sembunyiin tombol
 		-- petir hub juga, jadi layar bersih sebelum execute manual
 		"task.spawn(function() while true do pcall(function() ",
@@ -236,6 +236,9 @@ local function queuePayload()
 		"vim:SendMouseMoveEvent(ctr.X+(flip and 2 or -2),ctr.Y,game) end) end end) ",
 		"local q=queue_on_teleport or (syn and syn.queue_on_teleport) ",
 		"if q and e.APLAntiDCPayload then pcall(q,e.APLAntiDCPayload) end ",
+		"pcall(function() local c=game:GetService('ReplicatedStorage'):FindFirstChild('Client') "
+			.. "if c then for _,n in ipairs({'StoryUI','BossRushUI','RaidUI','SecretUI','ElemRushUI','DungeonUI','GuildUI'}) do "
+			.. "if not c:FindFirstChild(n) then local m=Instance.new('ModuleScript') m.Name=n m.Parent=c end end end end) ",
 		string.format("loadstring(game:HttpGet(%q))()", url),
 	})
 	env.APLAntiDCPayload = body
