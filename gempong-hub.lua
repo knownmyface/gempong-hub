@@ -110,6 +110,11 @@ local S = {
 	RelistOn = false,
 	BagMsg = "",
 	BagWorth = nil,
+	KrampusOn = false,
+	KrampusDiff = 1,
+	KrampusRuns = 0,
+	KrampusWins = 0,
+	KrampusBusy = false,
 }
 env.APLAntiDC = S
 
@@ -362,6 +367,25 @@ local function brandHub()
 end
 
 -- ===== Load base =====
+-- Game update renamed some Client UI modules; pixel-hub's activity
+-- module WaitForChilds each missing one for 10s, stalling the whole
+-- loader (UI included) for up to ~70s. Local placeholders make those
+-- waits return instantly; the hub logs them missing and moves on.
+local function patchClientModules()
+	pcall(function()
+		local client = game:GetService("ReplicatedStorage"):FindFirstChild("Client")
+		if not client then return end
+		for _, name in ipairs({ "StoryUI", "BossRushUI", "RaidUI", "SecretUI",
+			"ElemRushUI", "DungeonUI", "GuildUI" }) do
+			if not client:FindFirstChild(name) then
+				local stub = Instance.new("ModuleScript")
+				stub.Name = name
+				stub.Parent = client
+			end
+		end
+	end)
+end
+
 local function loadBase(reason, forceOff)
 	local url = BASE_URLS[CONFIG.BASE] or BASE_URLS.pixel
 	setStatus("loading base " .. CONFIG.BASE .. " (" .. tostring(reason) .. ")")
@@ -370,6 +394,7 @@ local function loadBase(reason, forceOff)
 	elseif forceOff then
 		forceOffPixelConfig()
 	end
+	patchClientModules()
 	local ok, err = pcall(function()
 		local src = game:HttpGet(url)
 		assert(type(src) == "string" and #src > 0, "HttpGet empty")
@@ -1210,17 +1235,13 @@ local function dailySet(on)
 			dailyPrev[id] = hubToggleValue(id)
 			setHubToggle(id, true)
 		end
-		S.CounterAutoOn = true
 		S.GuildAutoOn = true
 		if S.GuildAutoToggle and S.GuildAutoToggle.SetValue then
 			pcall(function() S.GuildAutoToggle:SetValue(true, true) end)
 		end
 		task.spawn(guildCycle)
-		if S.CounterAutoToggle and S.CounterAutoToggle.SetValue then
-			pcall(function() S.CounterAutoToggle:SetValue(true, true) end)
-		end
 		S.DailyMsg = "dailies running"
-		log("daily one-tap on: claim/mail/elem(+counter)/rush/raid")
+		log("daily one-tap on: claim/mail/elem/rush/raid (counter stays off)")
 	else
 		if dailyPrev then
 			for _, id in ipairs(DAILY_TOGGLES) do
@@ -1697,6 +1718,66 @@ local function buildUi()
 			log(title .. " injection failed, retrying:", tostring(err))
 		end
 	end
+	-- Pixelmas: Krampus is a limited boss outside the raid rotation list,
+	-- so the hub's Auto Raid dropdown never offers it. Same create/start/
+	-- back flow the hub raid module uses, boss key "krampus".
+	local function krampusStart()
+		if not S.KrampusOn or S.KrampusBusy then return end
+		S.KrampusBusy = true
+		task.spawn(function()
+			local hub = env.PixelHub
+			if hub and hub.Net then
+				local res, msg = hub.Net.call("Raid", "create", S.KrampusDiff, "krampus")
+				if not res then
+					log("krampus create refused:", tostring(msg))
+					if S.KrampusLabel then
+						pcall(function() S.KrampusLabel:SetText("refused: " .. tostring(msg)) end)
+					end
+				elseif hub.Net.call("Raid", "start") then
+					log("krampus started, diff", S.KrampusDiff)
+					if S.KrampusLabel then
+						pcall(function()
+							S.KrampusLabel:SetText(string.format("%d runs, %d won", S.KrampusRuns, S.KrampusWins))
+						end)
+					end
+				else
+					hub.Net.call("Raid", "leave")
+					log("krampus start refused, lobby left")
+				end
+			end
+			S.KrampusBusy = false
+		end)
+	end
+	pcall(function()
+		local battle = game:GetService("ReplicatedStorage")
+			:WaitForChild("Remotes"):WaitForChild("Battle")
+		connect(battle.OnClientEvent, function(ev, payload)
+			if not S.KrampusOn then return end
+			if ev == "rvoffer" then
+				local me = LocalPlayer.UserId
+				if type(payload) == "table" and payload.op == "offer" and payload.raid
+					and (payload.leader == nil or payload.leader == me) then
+					task.spawn(function()
+						local hub = env.PixelHub
+						if hub and hub.Net then hub.Net.call("Revive", "again") end
+					end)
+				end
+				return
+			end
+			if ev ~= "raidend" then return end
+			S.KrampusRuns = S.KrampusRuns + 1
+			if type(payload) == "table" and payload.result == "win" then
+				S.KrampusWins = S.KrampusWins + 1
+			end
+			task.spawn(function()
+				local hub = env.PixelHub
+				if hub and hub.Net then hub.Net.call("Raid", "back") end
+				task.wait(1)
+				krampusStart()
+			end)
+		end)
+	end)
+
 	local function injectGempongFeatures()
 		local hub = env.PixelHub
 		if hub and not hub.GempongBoxesV4 then
@@ -1818,6 +1899,49 @@ local function buildUi()
 				rebind = function() S.BagLabel = label end,
 			}
 		end)
+		adoptOrCreate("GempongPixelmas", "Auto", "right", "Pixelmas", function(box)
+			local dd = box:AddDropdown("GempongKrampusDiff", {
+				Text = "Krampus Difficulty",
+				Values = { "NORMAL", "NIGHTMARE", "ABYSS" },
+				Default = "NORMAL",
+				NoSave = true,
+			})
+			if dd and dd.OnChanged then
+				pcall(function()
+					dd:OnChanged(function(v)
+						S.KrampusDiff = ({ NORMAL = 1, NIGHTMARE = 2, ABYSS = 3 })[v] or 1
+					end)
+				end)
+			end
+			local toggle = box:AddToggle("GempongKrampusOn", {
+				Text = "Auto Krampus Raid",
+				Default = false,
+				NoSave = true,
+				Callback = function(v)
+					S.KrampusOn = v == true
+					if S.KrampusOn then krampusStart() end
+				end,
+			})
+			local label = box:AddLabel("off")
+			S.KrampusLabel = label
+			return {
+				toggle = toggle,
+				rebind = function()
+					S.KrampusLabel = label
+					if toggle.OnChanged then
+						toggle:OnChanged(function(v)
+							S.KrampusOn = v == true
+							if S.KrampusOn then krampusStart() end
+						end)
+					end
+					if not S.KrampusForcedOff then
+						S.KrampusForcedOff = true
+						S.KrampusOn = false
+						if toggle.SetValue then toggle:SetValue(false, true) end
+					end
+				end,
+			}
+		end)
 		-- Counter Team (Team tab)
 		local bosses = bossList()
 		if bosses then
@@ -1870,7 +1994,11 @@ local function buildUi()
 					if auto.OnChanged then
 						auto:OnChanged(function(v) S.CounterAutoOn = v == true end)
 					end
-					if auto.SetValue then auto:SetValue(S.CounterAutoOn, true) end
+					if not S.CounterForcedOff then
+					S.CounterForcedOff = true
+					S.CounterAutoOn = false
+					if auto.SetValue then auto:SetValue(false, true) end
+				end
 				end }
 			end)
 		end
